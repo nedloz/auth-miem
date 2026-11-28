@@ -1,5 +1,5 @@
-from pydantic import BaseModel, ConfigDict, EmailStr, UUID4, field_validator
-from typing import Optional, Any
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints, UUID4, field_validator
+from typing import Annotated, Optional, Any
 from datetime import datetime
 
 class UserCreate(BaseModel):
@@ -95,6 +95,14 @@ class InternalEmailVerificationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     user_id: UUID4
+
+
+class InternalEmailNotificationRequest(InternalEmailVerificationRequest):
+    event_type: str = Field(pattern=r"^notification\.[a-z][a-z0-9_]{0,47}$")
+    variables: dict[
+        Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,47}$")],
+        Annotated[str, StringConstraints(strict=True, max_length=1000, pattern=r"^[^\r\n]*$")],
+    ] = Field(default_factory=dict, max_length=16)
 
 
 class InternalUserProfilePayload(BaseModel):

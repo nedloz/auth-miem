@@ -25,6 +25,14 @@ class EmailDeliveryError(RuntimeError):
     """
 
 
+class EmailTemplateNotFound(LookupError):
+    pass
+
+
+class EmailTemplateVariablesError(ValueError):
+    pass
+
+
 _PLACEHOLDER_RE = re.compile(r"\{(\w+)\}")
 _DOCUMENT_BODY_RE = re.compile(r"(<body\b[^>]*>)(.*)(</body\s*>)", re.IGNORECASE | re.DOTALL)
 _BLOCK_TAGS = {"p", "div", "br", "h1", "h2", "h3", "h4", "li", "tr", "table"}
@@ -92,7 +100,7 @@ def render_template(template: str, values: dict[str, str], *, escape: bool) -> s
 
 async def _customized_content(
     event_type: str,
-    default: tuple[str, str, str],
+    default: tuple[str, str, str] | None,
     /,
     **values: str,
 ) -> tuple[str, str, str]:
@@ -112,25 +120,39 @@ async def _customized_content(
                     {"event_type": event_type},
                 )
             ).first()
-    except Exception:
+    except Exception as exc:
+        if default is None:
+            logger.exception("Не удалось прочитать шаблон письма %s", event_type)
+            raise EmailDeliveryError("Email template unavailable") from exc
         logger.exception("Не удалось прочитать шаблон письма %s, отправляется встроенный текст", event_type)
         return default
-    if row is None or not (row.subject_template or "").strip() or not (row.body_html or "").strip():
+    if row is None:
+        if default is None:
+            raise EmailTemplateNotFound(event_type)
         return default
+    if not (row.subject_template or "").strip() or not (row.body_html or "").strip():
+        if default is None:
+            raise EmailDeliveryError("Email template is empty")
+        return default
+
+    required = set(_PLACEHOLDER_RE.findall(row.subject_template))
+    required.update(_PLACEHOLDER_RE.findall(row.body_html))
+    if default is None and required != values.keys():
+        raise EmailTemplateVariablesError("Email template variables do not match")
 
     subject = render_template(row.subject_template, values, escape=False)
     html_body = render_template(row.body_html, values, escape=True)
-    unknown = (
-        set(_PLACEHOLDER_RE.findall(row.subject_template + row.body_html))
-        - values.keys()
-    )
     action_variable = _ACTION_URLS.get(event_type)
     valid_link = True
     if action_variable is not None:
-        parser = _ActionLinkParser(values[action_variable])
-        parser.feed(html_body)
-        valid_link = parser.found
-    if unknown or "\r" in subject or "\n" in subject or not valid_link:
+        valid_link = False
+        if action_variable in values:
+            parser = _ActionLinkParser(values[action_variable])
+            parser.feed(html_body)
+            valid_link = parser.found
+    if required - values.keys() or "\r" in subject or "\n" in subject or not valid_link:
+        if default is None:
+            raise EmailDeliveryError("Email template is invalid")
         # Не отправляем письмо с опечаткой в переменной, без кнопки действия или
         # с переносом строки в теме. Не логируем содержимое письма и секретную ссылку.
         logger.warning("Некорректный шаблон %s, отправляется встроенный текст", event_type)
@@ -293,7 +315,7 @@ async def send_email(
 async def send_templated_email(
     recipient: str,
     event_type: str,
-    default: tuple[str, str, str],
+    default: tuple[str, str, str] | None,
     values: dict[str, str],
     *,
     kind: str | None = None,
