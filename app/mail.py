@@ -26,6 +26,7 @@ class EmailDeliveryError(RuntimeError):
 
 
 _PLACEHOLDER_RE = re.compile(r"\{(\w+)\}")
+_DOCUMENT_BODY_RE = re.compile(r"(<body\b[^>]*>)(.*)(</body\s*>)", re.IGNORECASE | re.DOTALL)
 _BLOCK_TAGS = {"p", "div", "br", "h1", "h2", "h3", "h4", "li", "tr", "table"}
 _ACTION_URLS = {"email_verification": "verification_url", "password_reset": "reset_url"}
 
@@ -92,6 +93,7 @@ def render_template(template: str, values: dict[str, str], *, escape: bool) -> s
 async def _customized_content(
     event_type: str,
     default: tuple[str, str, str],
+    /,
     **values: str,
 ) -> tuple[str, str, str]:
     """Текст письма, отредактированный в админке (core.email_templates).
@@ -134,6 +136,28 @@ async def _customized_content(
         logger.warning("Некорректный шаблон %s, отправляется встроенный текст", event_type)
         return default
     return subject, html_to_text(html_body), html_body
+
+
+def _apply_email_layout(subject: str, html_body: str) -> str:
+    def wrap(content: str) -> str:
+        return (
+            '<div style="max-width:600px;margin:0 auto;padding:24px;'
+            'border:1px solid #e2e8f0;border-radius:8px;'
+            'font-family:Arial,sans-serif;line-height:1.5;color:#172033;">'
+            f"{content}</div>"
+        )
+
+    document = _DOCUMENT_BODY_RE.search(html_body)
+    if document:
+        # Сохраняем стили в head и атрибуты body у сохранённых полных HTML-документов.
+        start, end = document.span(2)
+        return html_body[:start] + wrap(document[2]) + html_body[end:]
+
+    return (
+        '<!doctype html><html lang="ru"><head><meta charset="utf-8">'
+        f"<title>{html.escape(subject)}</title></head><body>"
+        f"{wrap(html_body)}</body></html>"
+    )
 
 
 def _validate_smtp_settings() -> None:
@@ -266,6 +290,25 @@ async def send_email(
     EMAILS_SENT.labels(kind=kind, result="sent").inc()
 
 
+async def send_templated_email(
+    recipient: str,
+    event_type: str,
+    default: tuple[str, str, str],
+    values: dict[str, str],
+    *,
+    kind: str | None = None,
+) -> None:
+    """Отправляет письмо по шаблону события в общем HTML-макете."""
+    subject, text_body, html_body = await _customized_content(event_type, default, **values)
+    await send_email(
+        recipient=recipient,
+        subject=subject,
+        text_body=text_body,
+        html_body=_apply_email_layout(subject, html_body),
+        kind=kind if kind is not None else event_type,
+    )
+
+
 def _verification_email_content(
     verification_url: str,
 ) -> tuple[str, str, str]:
@@ -287,13 +330,6 @@ def _verification_email_content(
 """
 
     html_body = f"""
-<!DOCTYPE html>
-<html lang="ru">
-<head>
-    <meta charset="UTF-8">
-    <title>{subject}</title>
-</head>
-<body>
     <h2>Подтверждение электронной почты</h2>
 
     <p>
@@ -303,7 +339,7 @@ def _verification_email_content(
 
     <p>
         <a
-            href="{verification_url}"
+            href="{html.escape(verification_url, quote=True)}"
             style="
                 display:inline-block;
                 padding:12px 20px;
@@ -321,8 +357,6 @@ def _verification_email_content(
         Если вы не регистрировались в системе,
         просто проигнорируйте это письмо.
     </p>
-</body>
-</html>
 """
 
     return subject, text_body, html_body
@@ -336,17 +370,11 @@ async def send_verification_email(
     Отправляет письмо подтверждения.
     """
 
-    subject, text_body, html_body = await _customized_content(
-        "email_verification",
-        _verification_email_content(verification_url),
-        verification_url=verification_url,
-    )
-
-    await send_email(
+    await send_templated_email(
         recipient=recipient,
-        subject=subject,
-        text_body=text_body,
-        html_body=html_body,
+        event_type="email_verification",
+        default=_verification_email_content(verification_url),
+        values={"verification_url": verification_url},
         kind="verification",
     )
 
@@ -370,13 +398,6 @@ def _password_reset_email_content(
 """
 
     html_body = f"""
-<!DOCTYPE html>
-<html lang="ru">
-<head>
-    <meta charset="utf-8">
-    <title>{subject}</title>
-</head>
-<body>
     <h2>Сброс пароля</h2>
 
     <p>
@@ -385,7 +406,7 @@ def _password_reset_email_content(
 
     <p>
         <a
-            href="{reset_url}"
+            href="{html.escape(reset_url, quote=True)}"
             style="
                 display:inline-block;
                 padding:12px 20px;
@@ -403,8 +424,6 @@ def _password_reset_email_content(
         Если вы не запрашивали сброс пароля,
         просто проигнорируйте это письмо.
     </p>
-</body>
-</html>
 """
 
     return subject, text_body, html_body
@@ -418,16 +437,9 @@ async def send_password_reset_email(
     Отправляет письмо восстановления пароля.
     """
 
-    subject, text_body, html_body = await _customized_content(
-        "password_reset",
-        _password_reset_email_content(reset_url),
-        reset_url=reset_url,
-    )
-
-    await send_email(
+    await send_templated_email(
         recipient=recipient,
-        subject=subject,
-        text_body=text_body,
-        html_body=html_body,
-        kind="password_reset",
+        event_type="password_reset",
+        default=_password_reset_email_content(reset_url),
+        values={"reset_url": reset_url},
     )

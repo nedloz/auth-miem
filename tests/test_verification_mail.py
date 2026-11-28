@@ -74,6 +74,55 @@ def test_database_outage_uses_builtin_verification_email(template_db, monkeypatc
     assert message["kind"] == "verification"
 
 
+@pytest.mark.parametrize("sender,variable,kind", [
+    (mail.send_verification_email, "verification_url", "verification"),
+    (mail.send_password_reset_email, "reset_url", "password_reset"),
+])
+@pytest.mark.parametrize("from_database", [True, False])
+def test_auth_emails_use_shared_layout(template_db, monkeypatch, sender, variable, kind, from_database):
+    set_template, session = template_db
+    if from_database:
+        set_template("Тема & текст", f'<a href="{{{variable}}}">Открыть</a>')
+    else:
+        session.execute.side_effect = RuntimeError("database unavailable")
+    send = AsyncMock()
+    monkeypatch.setattr(mail, "send_email", send)
+    url = "https://example.org/action?token=abc&next=profile"
+
+    asyncio.run(sender("a@b.ru", url))
+
+    message = send.call_args.kwargs
+    assert message["kind"] == kind
+    assert url in message["text_body"]
+    assert message["html_body"].count("<html ") == 1
+    assert '<body><div style="max-width:600px;' in message["html_body"]
+    assert 'href="https://example.org/action?token=abc&amp;next=profile"' in message["html_body"]
+    if from_database:
+        assert message["subject"] == "Тема & текст"
+        assert "<title>Тема &amp; текст</title>" in message["html_body"]
+
+
+def test_notification_uses_stored_document_with_shared_layout(template_db, monkeypatch):
+    set_template, session = template_db
+    head = "<head><style>p { color: navy; }</style></head>"
+    set_template("Уведомление для {name}", f'<html>{head}<body class="notice"><p>{{name}}</p></body></html>')
+    send = AsyncMock()
+    monkeypatch.setattr(mail, "send_email", send)
+
+    asyncio.run(mail.send_templated_email(
+        "a@b.ru", "test_notification", ("default", "text", "html"), {"name": "<Анна>"},
+    ))
+
+    assert session.execute.await_args.args[1] == {"event_type": "test_notification"}
+    message = send.call_args.kwargs
+    assert message["subject"] == "Уведомление для <Анна>"
+    assert message["text_body"].strip() == "<Анна>"
+    assert message["kind"] == "test_notification"
+    assert message["html_body"].count("<html>") == 1
+    assert f'{head}<body class="notice"><div style="max-width:600px;' in message["html_body"]
+    assert "<p>&lt;Анна&gt;</p>" in message["html_body"]
+
+
 def test_verification_smtp_message_is_multipart(template_db, monkeypatch):
     set_template, _ = template_db
     set_template("Подтвердите почту", '<a href="{verification_url}">Подтвердить</a>')
